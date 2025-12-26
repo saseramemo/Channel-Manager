@@ -26,9 +26,13 @@
         .compression-info { position: absolute; bottom: 5px; right: 5px; background: rgba(0,0,0,0.7); color: white; padding: 2px 6px; border-radius: 3px; font-size: 10px; }
         .progress-bar { width: 100%; height: 4px; background: #374151; border-radius: 2px; overflow: hidden; margin-top: 5px; }
         .progress-fill { height: 100%; background: #3b82f6; transition: width 0.3s ease; }
+        .db-status { position: fixed; top: 10px; left: 10px; background: rgba(0,0,0,0.7); color: #0f0; padding: 5px 10px; font-size: 12px; border-radius: 3px; z-index: 1000; }
     </style>
 </head>
 <body class="bg-gray-900 text-gray-100 min-h-screen p-4 md:p-8">
+    <!-- IndexedDB Status -->
+    <div id="dbStatus" class="db-status hidden">IndexedDB: <span id="dbStatusText">Loading...</span></div>
+    
     <!-- Debug Info -->
     <div id="debugInfo" class="debug-info hidden"></div>
 
@@ -59,6 +63,9 @@
                 </label>
                 <button onclick="toggleDebug()" class="bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-lg transition text-sm flex items-center gap-2">
                     <i class="fas fa-bug"></i> Debug
+                </button>
+                <button onclick="clearAllData()" class="bg-red-800 hover:bg-red-700 px-4 py-2 rounded-lg transition text-sm flex items-center gap-2">
+                    <i class="fas fa-trash"></i> Clear All
                 </button>
             </div>
         </header>
@@ -215,7 +222,13 @@
     </div>
 
     <script>
-        let db = JSON.parse(localStorage.getItem('yt_manager_db')) || [];
+        // ==================== INDEXEDDB CONFIGURATION ====================
+        const DB_NAME = 'YouTubeManagerDB';
+        const DB_VERSION = 1;
+        const CHANNELS_STORE = 'channels';
+        const CONTENTS_STORE = 'contents';
+        
+        let db = null;
         let editingChannelId = null;
         let pendingDelete = { type: '', channelId: '', contentId: '' };
         let debugMode = false;
@@ -239,6 +252,212 @@
             }
         };
 
+        // ==================== INDEXEDDB FUNCTIONS ====================
+        async function initDB() {
+            return new Promise((resolve, reject) => {
+                const request = indexedDB.open(DB_NAME, DB_VERSION);
+                
+                request.onerror = (event) => {
+                    console.error('IndexedDB error:', event.target.error);
+                    showNotification('Error mengakses database', 'error');
+                    reject(event.target.error);
+                };
+                
+                request.onsuccess = (event) => {
+                    db = event.target.result;
+                    console.log('IndexedDB initialized successfully');
+                    updateDBStatus('Connected');
+                    resolve(db);
+                };
+                
+                request.onupgradeneeded = (event) => {
+                    const db = event.target.result;
+                    
+                    // Create channels store
+                    if (!db.objectStoreNames.contains(CHANNELS_STORE)) {
+                        const channelsStore = db.createObjectStore(CHANNELS_STORE, { keyPath: 'id' });
+                        channelsStore.createIndex('createdAt', 'createdAt', { unique: false });
+                    }
+                    
+                    // Create contents store with channelId as index
+                    if (!db.objectStoreNames.contains(CONTENTS_STORE)) {
+                        const contentsStore = db.createObjectStore(CONTENTS_STORE, { keyPath: 'id' });
+                        contentsStore.createIndex('channelId', 'channelId', { unique: false });
+                        contentsStore.createIndex('status', 'status', { unique: false });
+                        contentsStore.createIndex('done', 'done', { unique: false });
+                        contentsStore.createIndex('createdAt', 'createdAt', { unique: false });
+                    }
+                    
+                    console.log('Database schema created/upgraded');
+                };
+            });
+        }
+
+        async function getAllChannels() {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CHANNELS_STORE], 'readonly');
+                const store = transaction.objectStore(CHANNELS_STORE);
+                const request = store.getAll();
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function getChannel(id) {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CHANNELS_STORE], 'readonly');
+                const store = transaction.objectStore(CHANNELS_STORE);
+                const request = store.get(id);
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function saveChannelToDB(channel) {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CHANNELS_STORE], 'readwrite');
+                const store = transaction.objectStore(CHANNELS_STORE);
+                const request = store.put(channel);
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function deleteChannelFromDB(id) {
+            if (!db) await initDB();
+            
+            // First delete all contents for this channel
+            await deleteContentsByChannelId(id);
+            
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CHANNELS_STORE], 'readwrite');
+                const store = transaction.objectStore(CHANNELS_STORE);
+                const request = store.delete(id);
+                
+                request.onsuccess = () => resolve();
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function getContentsByChannel(channelId) {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CONTENTS_STORE], 'readonly');
+                const store = transaction.objectStore(CONTENTS_STORE);
+                const index = store.index('channelId');
+                const request = index.getAll(channelId);
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function getContent(id) {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CONTENTS_STORE], 'readonly');
+                const store = transaction.objectStore(CONTENTS_STORE);
+                const request = store.get(id);
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function saveContentToDB(content) {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CONTENTS_STORE], 'readwrite');
+                const store = transaction.objectStore(CONTENTS_STORE);
+                const request = store.put(content);
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function deleteContentFromDB(id) {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CONTENTS_STORE], 'readwrite');
+                const store = transaction.objectStore(CONTENTS_STORE);
+                const request = store.delete(id);
+                
+                request.onsuccess = () => resolve();
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function deleteContentsByChannelId(channelId) {
+            if (!db) await initDB();
+            const contents = await getContentsByChannel(channelId);
+            
+            const promises = contents.map(content => 
+                deleteContentFromDB(content.id)
+            );
+            
+            return Promise.all(promises);
+        }
+
+        async function getAllContents() {
+            if (!db) await initDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction([CONTENTS_STORE], 'readonly');
+                const store = transaction.objectStore(CONTENTS_STORE);
+                const request = store.getAll();
+                
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function clearAllData() {
+            if (confirm('Hapus SEMUA data? Tindakan ini tidak dapat dibatalkan!')) {
+                try {
+                    if (db) {
+                        const transaction1 = db.transaction([CHANNELS_STORE], 'readwrite');
+                        const store1 = transaction1.objectStore(CHANNELS_STORE);
+                        store1.clear();
+                        
+                        const transaction2 = db.transaction([CONTENTS_STORE], 'readwrite');
+                        const store2 = transaction2.objectStore(CONTENTS_STORE);
+                        store2.clear();
+                        
+                        showNotification('Semua data berhasil dihapus', 'warning');
+                        render();
+                    }
+                } catch (error) {
+                    console.error('Error clearing data:', error);
+                    showNotification('Gagal menghapus data', 'error');
+                }
+            }
+        }
+
+        // ==================== HELPER FUNCTIONS ====================
+        function updateDBStatus(status) {
+            const statusEl = document.getElementById('dbStatus');
+            const statusText = document.getElementById('dbStatusText');
+            
+            if (statusEl && statusText) {
+                statusEl.classList.remove('hidden');
+                statusText.textContent = status;
+                
+                if (status === 'Connected') {
+                    statusText.style.color = '#10b981';
+                } else if (status.includes('Error')) {
+                    statusText.style.color = '#ef4444';
+                } else {
+                    statusText.style.color = '#f59e0b';
+                }
+            }
+        }
+
         // Debug function
         function toggleDebug() {
             debugMode = !debugMode;
@@ -248,16 +467,38 @@
             if (debugMode) updateDebugInfo();
         }
         
-        function updateDebugInfo() {
+        async function updateDebugInfo() {
             if (!debugMode) return;
-            const debugInfo = document.getElementById('debugInfo');
-            const totalChannels = db.length;
-            const totalContents = db.reduce((sum, channel) => sum + channel.contents.length, 0);
             
-            debugInfo.innerHTML = `
-                Channels: ${totalChannels} | 
-                Contents: ${totalContents}
-            `;
+            try {
+                const channels = await getAllChannels();
+                const contents = await getAllContents();
+                const totalChannels = channels.length;
+                const totalContents = contents.length;
+                
+                let totalImageSize = 0;
+                channels.forEach(channel => {
+                    if (channel.img) {
+                        totalImageSize += calculateBase64Size(channel.img);
+                    }
+                });
+                
+                contents.forEach(content => {
+                    if (content.thumb) {
+                        totalImageSize += calculateBase64Size(content.thumb);
+                    }
+                });
+                
+                const debugInfo = document.getElementById('debugInfo');
+                debugInfo.innerHTML = `
+                    Channels: ${totalChannels} | 
+                    Contents: ${totalContents} | 
+                    Images: ${formatBytes(totalImageSize)} |
+                    DB: ${DB_NAME} v${DB_VERSION}
+                `;
+            } catch (error) {
+                console.error('Error updating debug info:', error);
+            }
         }
 
         // Fungsi untuk menghitung ukuran base64 dalam bytes
@@ -288,40 +529,31 @@
             }, 3000);
         }
 
-        // Initialize
-        document.addEventListener('DOMContentLoaded', function() {
-            console.log('Initializing YouTube Manager...');
-            console.log('Initial db:', db);
-            render();
-            updateStats();
-            
-            const today = new Date().toISOString().split('T')[0];
-            document.getElementById('vidDate').min = today;
-            
-            document.getElementById('thumbPreviewContainer').classList.add('hidden');
-        });
-
-        // --- Core Functions ---
-        function render() {
+        // ==================== MAIN RENDER FUNCTION ====================
+        async function render() {
             try {
-                console.log('Rendering, current db:', db);
-                localStorage.setItem('yt_manager_db', JSON.stringify(db));
+                console.log('Rendering from IndexedDB...');
+                
+                const channels = await getAllChannels();
                 const container = document.getElementById('channelContainer');
                 const placeholder = document.getElementById('noChannelPlaceholder');
                 
-                if (!db || db.length === 0) {
+                if (!channels || channels.length === 0) {
                     console.log('No channels, showing placeholder');
                     container.innerHTML = '';
                     placeholder.classList.remove('hidden');
+                    updateStats();
                     return;
                 }
                 
-                console.log('Rendering', db.length, 'channels');
+                console.log('Rendering', channels.length, 'channels');
                 placeholder.classList.add('hidden');
                 container.innerHTML = '';
 
-                db.forEach(channel => {
-                    if (!channel.contents) channel.contents = [];
+                // Process each channel
+                for (const channel of channels) {
+                    const contents = await getContentsByChannel(channel.id);
+                    channel.contents = contents || [];
                     
                     const pending = channel.contents.filter(c => !c.done);
                     const finished = channel.contents.filter(c => c.done);
@@ -409,7 +641,7 @@
                         </div>
                     `;
                     container.appendChild(chanEl);
-                });
+                }
                 
                 updateStats();
                 if (debugMode) updateDebugInfo();
@@ -481,7 +713,7 @@
             `;
         }
 
-        // --- Channel Actions ---
+        // ==================== CHANNEL FUNCTIONS ====================
         function openChannelModal() {
             console.log('Opening channel modal');
             editingChannelId = null;
@@ -692,7 +924,7 @@
 
                 let imgBase64 = "";
                 if (editingChannelId) {
-                    const existingChannel = db.find(c => c.id === editingChannelId);
+                    const existingChannel = await getChannel(editingChannelId);
                     imgBase64 = existingChannel?.img || "";
                 }
                 
@@ -712,27 +944,31 @@
                     }
                 }
 
+                const channelData = { 
+                    name, 
+                    img: imgBase64,
+                    updatedAt: new Date().toISOString()
+                };
+
                 if (editingChannelId) {
                     console.log('Editing existing channel:', editingChannelId);
-                    const idx = db.findIndex(c => c.id === editingChannelId);
-                    if (idx !== -1) {
-                        db[idx].name = name;
-                        db[idx].img = imgBase64;
-                        console.log('Channel updated:', db[idx]);
+                    const existingChannel = await getChannel(editingChannelId);
+                    if (existingChannel) {
+                        channelData.id = editingChannelId;
+                        channelData.createdAt = existingChannel.createdAt || new Date().toISOString();
+                        channelData.contents = existingChannel.contents || [];
+                        await saveChannelToDB(channelData);
+                        console.log('Channel updated:', channelData);
                         showNotification("Channel berhasil diperbarui");
                     }
                 } else {
                     console.log('Creating new channel...');
                     const newId = 'ch_' + Date.now().toString() + '_' + Math.random().toString(36).substr(2, 9);
-                    const newChannel = { 
-                        id: newId, 
-                        name, 
-                        img: imgBase64, 
-                        contents: [],
-                        createdAt: new Date().toISOString()
-                    };
-                    console.log('New channel:', newChannel);
-                    db.push(newChannel);
+                    channelData.id = newId;
+                    channelData.createdAt = new Date().toISOString();
+                    channelData.contents = [];
+                    console.log('New channel:', channelData);
+                    await saveChannelToDB(channelData);
                     showNotification("Channel berhasil ditambahkan");
                 }
                 
@@ -741,7 +977,6 @@
                 saveBtn.disabled = false;
                 
                 closeModal('channelModal');
-                console.log('Database after save:', db);
                 render();
             } catch (error) {
                 console.error('Save channel error:', error);
@@ -752,9 +987,9 @@
             }
         }
 
-        function editChannel(id) {
+        async function editChannel(id) {
             console.log('Editing channel:', id);
-            const chan = db.find(c => c.id === id);
+            const chan = await getChannel(id);
             if (!chan) return;
             
             editingChannelId = id;
@@ -781,9 +1016,9 @@
             document.getElementById('chanName').focus();
         }
 
-        // --- Content Actions ---
-        function openContentModal(chanId) {
-            const channelExists = db.find(ch => ch.id === chanId);
+        // ==================== CONTENT FUNCTIONS ====================
+        async function openContentModal(chanId) {
+            const channelExists = await getChannel(chanId);
             if (!channelExists) {
                 showNotification("Channel tidak ditemukan!", "error");
                 return;
@@ -824,8 +1059,8 @@
                     return;
                 }
 
-                const chanIdx = db.findIndex(ch => ch.id === chanId);
-                if (chanIdx === -1) {
+                const channel = await getChannel(chanId);
+                if (!channel) {
                     showNotification("Channel tidak ditemukan", "error");
                     closeModal('contentModal');
                     return;
@@ -852,48 +1087,40 @@
                         return;
                     }
                 } else if (contId) {
-                    const oldContent = db[chanIdx].contents.find(c => c.id === contId);
+                    const oldContent = await getContent(contId);
                     thumbBase64 = oldContent?.thumb || "";
                     thumbSize = oldContent?.thumbSize || "";
                 }
 
+                const contentData = { 
+                    title, 
+                    date, 
+                    desc, 
+                    thumb: thumbBase64,
+                    thumbSize: thumbSize,
+                    status: status,
+                    channelId: chanId,
+                    updatedAt: new Date().toISOString()
+                };
+
                 if (contId) {
-                    const cIdx = db[chanIdx].contents.findIndex(c => c.id === contId);
-                    if (cIdx !== -1) {
-                        db[chanIdx].contents[cIdx] = { 
-                            ...db[chanIdx].contents[cIdx], 
-                            title, 
-                            date, 
-                            desc, 
-                            thumb: thumbBase64,
-                            thumbSize: thumbSize,
-                            status: status,
-                            updatedAt: new Date().toISOString()
-                        };
-                        console.log('Content updated:', db[chanIdx].contents[cIdx]);
+                    const oldContent = await getContent(contId);
+                    if (oldContent) {
+                        contentData.id = contId;
+                        contentData.createdAt = oldContent.createdAt || new Date().toISOString();
+                        contentData.done = oldContent.done || false;
+                        await saveContentToDB(contentData);
+                        console.log('Content updated:', contentData);
                         showNotification("Konten berhasil diperbarui");
                     }
                 } else {
                     const newId = 'cnt_' + Date.now().toString() + '_' + Math.random().toString(36).substr(2, 9);
-                    const newContent = { 
-                        id: newId, 
-                        title, 
-                        date, 
-                        desc, 
-                        thumb: thumbBase64, 
-                        thumbSize: thumbSize,
-                        status: status,
-                        done: false,
-                        createdAt: new Date().toISOString()
-                    };
+                    contentData.id = newId;
+                    contentData.done = false;
+                    contentData.createdAt = new Date().toISOString();
                     
-                    if (!db[chanIdx].contents) {
-                        db[chanIdx].contents = [];
-                    }
-                    
-                    db[chanIdx].contents.push(newContent);
-                    console.log('Content added:', newContent);
-                    console.log('Channel contents after add:', db[chanIdx].contents);
+                    await saveContentToDB(contentData);
+                    console.log('Content added:', contentData);
                     showNotification("Konten berhasil ditambahkan");
                 }
 
@@ -910,14 +1137,14 @@
             }
         }
 
-        function editContent(chanId, contId) {
-            const chan = db.find(ch => ch.id === chanId);
-            if (!chan) {
+        async function editContent(chanId, contId) {
+            const channel = await getChannel(chanId);
+            if (!channel) {
                 showNotification("Channel tidak ditemukan", "error");
                 return;
             }
             
-            const cont = chan.contents.find(c => c.id === contId);
+            const cont = await getContent(contId);
             if (!cont) {
                 showNotification("Konten tidak ditemukan", "error");
                 return;
@@ -955,44 +1182,41 @@
             }, 100);
         }
 
-        function toggleContentStatus(chanId, contId) {
-            const chanIdx = db.findIndex(ch => ch.id === chanId);
-            if (chanIdx === -1) return;
+        async function toggleContentStatus(chanId, contId) {
+            const content = await getContent(contId);
+            if (!content) return;
             
-            const contIdx = db[chanIdx].contents.findIndex(c => c.id === contId);
-            if (contIdx === -1) return;
+            content.done = !content.done;
             
-            db[chanIdx].contents[contIdx].done = !db[chanIdx].contents[contIdx].done;
-            
-            if (db[chanIdx].contents[contIdx].done) {
-                db[chanIdx].contents[contIdx].status = 'uploaded';
+            if (content.done) {
+                content.status = 'uploaded';
                 showNotification("Konten ditandai sebagai selesai");
             } else {
                 showNotification("Status konten dikembalikan");
             }
             
+            await saveContentToDB(content);
             render();
         }
 
-        // --- Delete Functions ---
-        function promptDelete(type, channelId, contentId = null) {
+        // ==================== DELETE FUNCTIONS ====================
+        async function promptDelete(type, channelId, contentId = null) {
             pendingDelete = { type, channelId, contentId };
             
             if (type === 'channel') {
-                const channel = db.find(c => c.id === channelId);
+                const channel = await getChannel(channelId);
                 if (!channel) return;
+                
+                const contents = await getContentsByChannel(channelId);
                 
                 document.getElementById('deleteModalTitle').textContent = "Hapus Channel";
                 document.getElementById('deleteModalMessage').innerHTML = `
                     Anda akan menghapus channel <strong>${channel.name}</strong> 
-                    beserta semua kontennya (${channel.contents ? channel.contents.length : 0} konten). 
+                    beserta semua kontennya (${contents.length} konten). 
                     Tindakan ini tidak dapat dibatalkan.
                 `;
             } else if (type === 'content') {
-                const channel = db.find(c => c.id === channelId);
-                if (!channel) return;
-                
-                const content = channel.contents.find(c => c.id === contentId);
+                const content = await getContent(contentId);
                 if (!content) return;
                 
                 document.getElementById('deleteModalTitle').textContent = "Hapus Konten";
@@ -1005,25 +1229,27 @@
             document.getElementById('deleteModal').classList.add('active');
         }
 
-        function confirmDelete() {
+        async function confirmDelete() {
             const { type, channelId, contentId } = pendingDelete;
             
-            if (type === 'channel') {
-                db = db.filter(c => c.id !== channelId);
-                showNotification("Channel berhasil dihapus");
-            } else if (type === 'content') {
-                const chanIdx = db.findIndex(ch => ch.id === channelId);
-                if (chanIdx !== -1) {
-                    db[chanIdx].contents = db[chanIdx].contents.filter(c => c.id !== contentId);
+            try {
+                if (type === 'channel') {
+                    await deleteChannelFromDB(channelId);
+                    showNotification("Channel berhasil dihapus");
+                } else if (type === 'content') {
+                    await deleteContentFromDB(contentId);
                     showNotification("Konten berhasil dihapus");
                 }
+                
+                closeModal('deleteModal');
+                render();
+            } catch (error) {
+                console.error('Delete error:', error);
+                showNotification("Gagal menghapus", "error");
             }
-            
-            closeModal('deleteModal');
-            render();
         }
 
-        // --- Utilities ---
+        // ==================== UTILITY FUNCTIONS ====================
         function closeModal(id) { 
             document.getElementById(id).classList.remove('active'); 
         }
@@ -1041,119 +1267,143 @@
             }
         }
 
-        // --- Stats Functions ---
-        function updateStats() {
+        // ==================== STATS FUNCTIONS ====================
+        async function updateStats() {
             const statsContainer = document.getElementById('statsOverview');
             
-            if (!db || db.length === 0) {
-                statsContainer.innerHTML = '';
-                return;
+            try {
+                const channels = await getAllChannels();
+                const contents = await getAllContents();
+                
+                if (!channels || channels.length === 0) {
+                    statsContainer.innerHTML = '';
+                    return;
+                }
+                
+                const totalChannels = channels.length;
+                const totalContents = contents.length;
+                const doneContents = contents.filter(c => c.done).length;
+                const pendingContents = totalContents - doneContents;
+                
+                let totalImageSize = 0;
+                channels.forEach(channel => {
+                    if (channel.img) {
+                        totalImageSize += calculateBase64Size(channel.img);
+                    }
+                });
+                
+                contents.forEach(content => {
+                    if (content.thumb) {
+                        totalImageSize += calculateBase64Size(content.thumb);
+                    }
+                });
+                
+                const planned = contents.filter(c => c.status === 'planned').length;
+                const recording = contents.filter(c => c.status === 'recording').length;
+                const editing = contents.filter(c => c.status === 'editing').length;
+                const uploaded = contents.filter(c => c.status === 'uploaded').length;
+                
+                statsContainer.innerHTML = `
+                    <div class="stats-card p-6 rounded-2xl">
+                        <div class="flex items-center justify-between mb-4">
+                            <h3 class="text-lg font-bold">Channel</h3>
+                            <i class="fas fa-users text-blue-400 text-xl"></i>
+                        </div>
+                        <p class="text-3xl font-bold">${totalChannels}</p>
+                        <p class="text-sm text-gray-400 mt-1">Total channel yang dikelola</p>
+                    </div>
+                    
+                    <div class="stats-card p-6 rounded-2xl">
+                        <div class="flex items-center justify-between mb-4">
+                            <h3 class="text-lg font-bold">Konten</h3>
+                            <i class="fas fa-video text-green-400 text-xl"></i>
+                        </div>
+                        <div class="flex justify-between items-end">
+                            <div>
+                                <p class="text-3xl font-bold">${totalContents}</p>
+                                <p class="text-sm text-gray-400 mt-1">Total konten</p>
+                            </div>
+                            <div class="text-right">
+                                <p class="text-xl font-bold ${pendingContents > 0 ? 'text-yellow-400' : 'text-green-400'}">${pendingContents}</p>
+                                <p class="text-xs text-gray-400">Dalam proses</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="stats-card p-6 rounded-2xl">
+                        <div class="flex items-center justify-between mb-4">
+                            <h3 class="text-lg font-bold">Penyimpanan Gambar</h3>
+                            <i class="fas fa-sd-card text-purple-400 text-xl"></i>
+                        </div>
+                        <div class="space-y-2">
+                            <div class="flex justify-between items-center">
+                                <span class="text-sm">Total Ukuran</span>
+                                <span class="font-bold">${formatBytes(totalImageSize)}</span>
+                            </div>
+                            <div class="flex justify-between items-center">
+                                <span class="text-sm">Thumbnail Optimal</span>
+                                <span class="font-bold text-green-400">≤${IMAGE_CONFIG.THUMBNAIL.targetSizeKB}KB</span>
+                            </div>
+                            <div class="flex justify-between items-center">
+                                <span class="text-sm">Profil Optimal</span>
+                                <span class="font-bold text-green-400">≤${IMAGE_CONFIG.PROFILE.targetSizeKB}KB</span>
+                            </div>
+                            <div class="text-xs text-gray-500 mt-2">IndexedDB: ${DB_NAME}</div>
+                        </div>
+                    </div>
+                `;
+            } catch (error) {
+                console.error('Error updating stats:', error);
             }
-            
-            const totalChannels = db.length;
-            const totalContents = db.reduce((sum, channel) => sum + (channel.contents ? channel.contents.length : 0), 0);
-            const doneContents = db.reduce((sum, channel) => sum + (channel.contents ? channel.contents.filter(c => c.done).length : 0), 0);
-            const pendingContents = totalContents - doneContents;
-            
-            let totalImageSize = 0;
-            db.forEach(channel => {
-                if (channel.img) {
-                    totalImageSize += calculateBase64Size(channel.img);
-                }
-                if (channel.contents) {
-                    channel.contents.forEach(content => {
-                        if (content.thumb) {
-                            totalImageSize += calculateBase64Size(content.thumb);
-                        }
-                    });
-                }
-            });
-            
-            const planned = db.reduce((sum, channel) => sum + (channel.contents ? channel.contents.filter(c => c.status === 'planned').length : 0), 0);
-            const recording = db.reduce((sum, channel) => sum + (channel.contents ? channel.contents.filter(c => c.status === 'recording').length : 0), 0);
-            const editing = db.reduce((sum, channel) => sum + (channel.contents ? channel.contents.filter(c => c.status === 'editing').length : 0), 0);
-            const uploaded = db.reduce((sum, channel) => sum + (channel.contents ? channel.contents.filter(c => c.status === 'uploaded').length : 0), 0);
-            
-            statsContainer.innerHTML = `
-                <div class="stats-card p-6 rounded-2xl">
-                    <div class="flex items-center justify-between mb-4">
-                        <h3 class="text-lg font-bold">Channel</h3>
-                        <i class="fas fa-users text-blue-400 text-xl"></i>
-                    </div>
-                    <p class="text-3xl font-bold">${totalChannels}</p>
-                    <p class="text-sm text-gray-400 mt-1">Total channel yang dikelola</p>
-                </div>
-                
-                <div class="stats-card p-6 rounded-2xl">
-                    <div class="flex items-center justify-between mb-4">
-                        <h3 class="text-lg font-bold">Konten</h3>
-                        <i class="fas fa-video text-green-400 text-xl"></i>
-                    </div>
-                    <div class="flex justify-between items-end">
-                        <div>
-                            <p class="text-3xl font-bold">${totalContents}</p>
-                            <p class="text-sm text-gray-400 mt-1">Total konten</p>
-                        </div>
-                        <div class="text-right">
-                            <p class="text-xl font-bold ${pendingContents > 0 ? 'text-yellow-400' : 'text-green-400'}">${pendingContents}</p>
-                            <p class="text-xs text-gray-400">Dalam proses</p>
-                        </div>
-                    </div>
-                </div>
-                
-                <div class="stats-card p-6 rounded-2xl">
-                    <div class="flex items-center justify-between mb-4">
-                        <h3 class="text-lg font-bold">Penyimpanan Gambar</h3>
-                        <i class="fas fa-sd-card text-purple-400 text-xl"></i>
-                    </div>
-                    <div class="space-y-2">
-                        <div class="flex justify-between items-center">
-                            <span class="text-sm">Total Ukuran</span>
-                            <span class="font-bold">${formatBytes(totalImageSize)}</span>
-                        </div>
-                        <div class="flex justify-between items-center">
-                            <span class="text-sm">Thumbnail Optimal</span>
-                            <span class="font-bold text-green-400">≤${IMAGE_CONFIG.THUMBNAIL.targetSizeKB}KB</span>
-                        </div>
-                        <div class="flex justify-between items-center">
-                            <span class="text-sm">Profil Optimal</span>
-                            <span class="font-bold text-green-400">≤${IMAGE_CONFIG.PROFILE.targetSizeKB}KB</span>
-                        </div>
-                    </div>
-                </div>
-            `;
         }
 
-        // --- Data Management ---
-        function exportData() {
-            if (!db || db.length === 0) {
-                showNotification("Tidak ada data untuk diexport", "warning");
-                return;
+        // ==================== DATA MANAGEMENT ====================
+        async function exportData() {
+            try {
+                const channels = await getAllChannels();
+                const contents = await getAllContents();
+                
+                if (!channels || channels.length === 0) {
+                    showNotification("Tidak ada data untuk diexport", "warning");
+                    return;
+                }
+                
+                // Combine channels with their contents for export
+                const exportData = channels.map(channel => {
+                    const channelContents = contents.filter(c => c.channelId === channel.id);
+                    return {
+                        ...channel,
+                        contents: channelContents
+                    };
+                });
+                
+                const dataStr = JSON.stringify(exportData, null, 2);
+                const blob = new Blob([dataStr], {type: "application/json"});
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                const date = new Date().toISOString().split('T')[0];
+                a.download = `yt-manager-backup-${date}.json`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                
+                showNotification(`Data berhasil diexport (${channels.length} channel)`);
+            } catch (error) {
+                console.error('Export error:', error);
+                showNotification('Gagal mengeksport data', 'error');
             }
-            
-            const dataStr = JSON.stringify(db, null, 2);
-            const blob = new Blob([dataStr], {type: "application/json"});
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            const date = new Date().toISOString().split('T')[0];
-            a.download = `yt-manager-backup-${date}.json`;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            URL.revokeObjectURL(url);
-            
-            showNotification(`Data berhasil diexport (${db.length} channel)`);
         }
 
-        function importData(event) {
+        async function importData(event) {
             const file = event.target.files[0];
             if (!file) return;
             
             event.target.value = '';
             
             const reader = new FileReader();
-            reader.onload = (e) => {
+            reader.onload = async (e) => {
                 try {
                     const imported = JSON.parse(e.target.result);
                     
@@ -1162,7 +1412,7 @@
                     }
                     
                     const isValid = imported.every(channel => 
-                        channel.id && channel.name && (channel.contents === undefined || Array.isArray(channel.contents))
+                        channel.id && channel.name
                     );
                     
                     if (!isValid) {
@@ -1170,14 +1420,44 @@
                     }
                     
                     if (confirm(`Import ${imported.length} channel? Data saat ini akan digantikan.`)) {
-                        db = imported;
-                        db.forEach(channel => {
-                            if (!channel.contents) {
-                                channel.contents = [];
+                        // Clear existing data
+                        await clearAllData();
+                        
+                        // Import channels and contents
+                        for (const channel of imported) {
+                            // Save channel
+                            const channelToSave = {
+                                id: channel.id,
+                                name: channel.name,
+                                img: channel.img || '',
+                                createdAt: channel.createdAt || new Date().toISOString(),
+                                updatedAt: new Date().toISOString()
+                            };
+                            await saveChannelToDB(channelToSave);
+                            
+                            // Save contents if they exist
+                            if (channel.contents && Array.isArray(channel.contents)) {
+                                for (const content of channel.contents) {
+                                    const contentToSave = {
+                                        id: content.id || ('cnt_' + Date.now().toString() + '_' + Math.random().toString(36).substr(2, 9)),
+                                        title: content.title,
+                                        date: content.date,
+                                        desc: content.desc,
+                                        thumb: content.thumb || '',
+                                        thumbSize: content.thumbSize || '',
+                                        status: content.status || 'planned',
+                                        done: content.done || false,
+                                        channelId: channel.id,
+                                        createdAt: content.createdAt || new Date().toISOString(),
+                                        updatedAt: new Date().toISOString()
+                                    };
+                                    await saveContentToDB(contentToSave);
+                                }
                             }
-                        });
-                        render();
+                        }
+                        
                         showNotification(`${imported.length} channel berhasil diimport`);
+                        render();
                     }
                 } catch (err) {
                     showNotification("File tidak valid: " + err.message, "error");
@@ -1189,22 +1469,32 @@
             reader.readAsText(file);
         }
 
-        // Fix: Reset database if corrupted
-        function resetIfCorrupted() {
+        // ==================== INITIALIZATION ====================
+        document.addEventListener('DOMContentLoaded', async function() {
+            console.log('Initializing YouTube Manager with IndexedDB...');
+            
             try {
-                JSON.parse(localStorage.getItem('yt_manager_db'));
+                // Initialize IndexedDB
+                await initDB();
+                
+                // Initial render
+                await render();
+                
+                // Set today as min date for content
+                const today = new Date().toISOString().split('T')[0];
+                document.getElementById('vidDate').min = today;
+                
+                // Hide thumbnail preview initially
+                document.getElementById('thumbPreviewContainer').classList.add('hidden');
+                
+                showNotification('Aplikasi siap!', 'success');
+                
             } catch (error) {
-                console.error('Database corrupted, resetting...');
-                localStorage.removeItem('yt_manager_db');
-                db = [];
-                showNotification("Database telah direset karena error", "warning");
-                render();
+                console.error('Initialization error:', error);
+                showNotification('Error menginisialisasi database', 'error');
+                updateDBStatus('Error: ' + error.message);
             }
-        }
-
-        // Run on load
-        resetIfCorrupted();
-        render();
+        });
     </script>
 </body>
 </html>
